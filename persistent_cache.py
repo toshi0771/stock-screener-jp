@@ -49,8 +49,13 @@ class PersistentPriceCache:
         Returns:
             キャッシュファイルのパス
         """
-        return self.cache_dir / f"{stock_code}.pkl"
-    
+          # yfinanceの一括取得は4桁コード("7203")、銘柄一覧は5桁コード("72030")で
+        # 来るため、別ファイルに保存されて一括更新が効かなくなっていた。
+        # 4桁数字は5桁("7203"→"72030")にそろえて同じファイルを使う。
+        code = str(stock_code).strip()
+        if len(code) == 4 and code.isdigit():
+            code = code + "0"
+        return self.cache_dir / f"{code}.pkl"  
     def _load_cache_data(self, cache_path: Path) -> Optional[Tuple[pd.DataFrame, str]]:
         """
         キャッシュファイルからデータと最終更新日を読み込む
