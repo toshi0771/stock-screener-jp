@@ -30,6 +30,10 @@ if not SUPABASE_URL or not SUPABASE_ANON_KEY:
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
 print(f"✅ Supabase接続成功: {SUPABASE_URL}", file=sys.stderr)
 
+# ARKダッシュボード(トレンド転換bot連携)
+from ark_dashboard import ark_bp
+app.register_blueprint(ark_bp)
+
 
 def get_latest_screening_results(screening_type, market='all'):
     """

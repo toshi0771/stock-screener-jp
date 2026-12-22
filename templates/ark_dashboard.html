@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ARKダッシュボード | 株スク</title>
+    <link rel="icon" type="image/png" href="{{ url_for('static', filename='favicon.png') }}">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #001f3f; min-height: 100vh; padding: 20px; color: #333; }
+        .container { max-width: 1200px; margin: 0 auto; }
+        header { background: white; border-radius: 15px; padding: 26px 30px; margin-bottom: 24px; box-shadow: 0 10px 30px rgba(0,0,0,0.2); position: relative; }
+        .back { position: absolute; top: 18px; right: 25px; font-size: 12px; color: #888; text-decoration: none; }
+        .back:hover { color: #333; }
+        h1 { font-size: 26px; color: #333; margin-bottom: 6px; }
+        .subtitle { font-size: 14px; color: #666; margin-bottom: 18px; }
+        .run-btn { background: #4CAF50; color: white; border: none; padding: 13px 34px; font-size: 16px; border-radius: 8px; cursor: pointer; transition: all 0.2s ease; }
+        .run-btn:hover { background: #45a049; transform: translateY(-2px); box-shadow: 0 4px 8px rgba(0,0,0,0.2); }
+        .run-btn:disabled { background: #9bb99d; cursor: default; transform: none; box-shadow: none; }
+        .meta { display: inline-block; margin-left: 16px; font-size: 13px; color: #666; }
+        .legend { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: #666; align-items: center; }
+        .legend span { display: inline-flex; align-items: center; gap: 5px; }
+        .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+        .tick { width: 3px; height: 14px; background: #222; display: inline-block; }
+        .section { background: white; border-radius: 15px; padding: 22px 26px; margin-bottom: 20px; box-shadow: 0 6px 20px rgba(0,0,0,0.15); }
+        .section h2 { font-size: 18px; margin-bottom: 4px; display: flex; align-items: center; gap: 10px; }
+        .section .desc { font-size: 12px; color: #777; margin-bottom: 14px; }
+        .pill { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 12px; color: #fff; }
+        .up-c { background: #2e7d32; } .revup-c { background: #1565c0; } .revdown-c { background: #c62828; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+        .card { border: 1px solid #e3e8ee; border-radius: 10px; padding: 12px 14px; }
+        .card-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+        .sym { font-weight: 700; font-size: 16px; }
+        .cls { font-size: 11px; color: #666; background: #eef2f6; padding: 2px 8px; border-radius: 10px; margin-left: 8px; font-weight: 400; }
+        .price { font-size: 13px; color: #555; }
+        .bar { position: relative; height: 34px; margin: 4px 6px 8px; }
+        .bar .line { position: absolute; left: 0; right: 0; top: 50%; height: 2px; margin-top: -1px; background: #cfd8e3; }
+        .bar .ema { position: absolute; top: 50%; width: 24px; height: 24px; margin: -12px 0 0 -12px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; }
+        .bar .px { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1.5px; background: #222; }
+        .e20 { background: #1D9E75; } .e50 { background: #BA7517; } .e200 { background: #7F77DD; }
+        .stats { font-size: 12px; color: #555; line-height: 1.7; }
+        .stats b { color: #222; font-weight: 600; }
+        .empty { color: #999; font-size: 14px; padding: 8px 0; }
+        .intro { color: #9fb0c3; text-align: center; padding: 40px 0; font-size: 15px; }
+        .error { background: #fdecea; color: #b71c1c; border-radius: 8px; padding: 12px 16px; }
+        footer { text-align: center; padding: 18px 0 8px; font-size: 11px; color: #6b7a8d; letter-spacing: 0.5px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <a class="back" href="/">← 株スクに戻る</a>
+        <h1>ARKダッシュボード</h1>
+        <p class="subtitle">ARK保有の米国株・為替・先物・暗号通貨を、日足の50EMAと200EMAの傾きで判定します</p>
+        <button class="run-btn" id="runBtn">スクリーニング</button>
+        <span class="meta" id="meta"></span>
+        <div class="legend">
+            <span><i class="tick"></i>現在価格</span>
+            <span><i class="dot e20"></i>20EMA</span>
+            <span><i class="dot e50"></i>50EMA</span>
+            <span><i class="dot e200"></i>200EMA</span>
+            <span>位置は左が安く、右が高い</span>
+        </div>
+    </header>
+
+    <div id="result"><p class="intro">「スクリーニング」を押すと、今日の該当銘柄を表示します(毎朝更新)</p></div>
+    <footer>日足の判定です。投資の判断はご自身でお願いします。</footer>
+</div>
+
+<script>
+var SECTIONS = [
+    {key: 'up', cls: 'up-c', label: '上昇中', desc: '価格が50EMAの上で、50EMA・200EMAが緩やかに上向き(急騰は除く)'},
+    {key: 'rev_up', cls: 'revup-c', label: '転換 下降→上昇', desc: '下向きだった50EMAが上向きに転じ、200EMAは下向きでなく、価格が20EMA以上'},
+    {key: 'rev_down', cls: 'revdown-c', label: '転換 上昇→下降', desc: '上向きだった50EMAが下向きに転じ、200EMAは上向きでなく、価格が20EMA以下'}
+];
+var CLASS_LABEL = {stock: '米国株', fx: '為替', futures: '先物', crypto: '暗号通貨'};
+
+function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+        return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+}
+function fmt(n, d) { return Number(n).toFixed(d); }
+function sgn(n, d) { var v = Number(n); return (v >= 0 ? '+' : '') + v.toFixed(d) + '%'; }
+function priceDigits(v) { return v >= 1000 ? 0 : (v >= 100 ? 1 : 2); }
+
+function bar(r) {
+    var vals = [r.close, r.ema20, r.ema50, r.ema200].map(Number);
+    var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    var pad = (hi - lo) * 0.12 || 1;
+    lo -= pad; hi += pad;
+    var pos = function (v) { return ((Number(v) - lo) / (hi - lo) * 100).toFixed(1); };
+    return '<div class="bar"><div class="line"></div>' +
+        '<div class="ema e200" style="left:' + pos(r.ema200) + '%">200</div>' +
+        '<div class="ema e50" style="left:' + pos(r.ema50) + '%">50</div>' +
+        '<div class="ema e20" style="left:' + pos(r.ema20) + '%">20</div>' +
+        '<div class="px" style="left:' + pos(r.close) + '%"></div></div>';
+}
+
+function card(r, key) {
+    var detail;
+    if (key === 'up') {
+        detail = '50EMA傾き <b>' + sgn(r.slope50, 1) + '</b> / 200EMA傾き <b>' + sgn(r.slope200, 1) + '</b><br>50EMAとの乖離 <b>' + sgn(r.dev50, 1) + '</b>';
+    } else {
+        detail = '以前の50EMA傾き <b>' + sgn(r.prior50, 1) + '</b> → 直近5日 <b>' + sgn(r.now50, 2) + '</b><br>200EMA傾き <b>' + sgn(r.slope200, 1) + '</b>';
+    }
+    return '<div class="card"><div class="card-head"><div><span class="sym">' + esc(r.symbol) + '</span><span class="cls">' +
+        esc(CLASS_LABEL[r.asset_class] || r.asset_class) + '</span></div><div class="price">終値 ' +
+        fmt(r.close, priceDigits(Number(r.close))) + '</div></div>' + bar(r) + '<div class="stats">' + detail + '</div></div>';
+}
+
+function render(data) {
+    var html = '';
+    SECTIONS.forEach(function (s) {
+        var rows = data.groups[s.key] || [];
+        html += '<div class="section"><h2><span class="pill ' + s.cls + '">' + s.label + '</span>' + rows.length + '件</h2>' +
+            '<p class="desc">' + s.desc + '</p>';
+        html += rows.length ? '<div class="grid">' + rows.map(function (r) { return card(r, s.key); }).join('') + '</div>'
+                            : '<p class="empty">該当する銘柄はありません</p>';
+        html += '</div>';
+    });
+    document.getElementById('result').innerHTML = html;
+    document.getElementById('meta').textContent = data.screened_on ? '判定日: ' + data.screened_on : '';
+}
+
+document.getElementById('runBtn').addEventListener('click', function () {
+    var btn = this;
+    btn.disabled = true;
+    btn.textContent = '読み込み中...';
+    fetch('/api/ark-dashboard')
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+            if (!data.success) { throw new Error(data.error || '取得に失敗しました'); }
+            render(data);
+        })
+        .catch(function (e) {
+            document.getElementById('result').innerHTML = '<p class="error">取得に失敗しました: ' + esc(e.message) + '</p>';
+        })
+        .then(function () {
+            btn.disabled = false;
+            btn.textContent = 'スクリーニング';
+        });
+});
+</script>
+</body>
+</html>
