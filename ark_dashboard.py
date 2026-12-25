@@ -36,10 +36,10 @@ def api_ark_dashboard():
             if r.get("kind") in groups:
                 groups[r["kind"]].append(r)
 
-        # 上昇中: ゆっくり上昇している順 / 転換: 直近の変化が大きい順
+        # 上昇中: ゆっくり上昇している順 / 転換: ひげが新しい順
         groups["up"].sort(key=lambda r: r.get("slope50") or 0)
-        groups["rev_up"].sort(key=lambda r: -(r.get("now50") or 0))
-        groups["rev_down"].sort(key=lambda r: (r.get("now50") or 0))
+        groups["rev_up"].sort(key=lambda r: r.get("wick_date") or "", reverse=True)
+        groups["rev_down"].sort(key=lambda r: r.get("wick_date") or "", reverse=True)
 
         screened_on = max((r["screened_on"] for r in rows), default=None)
         return jsonify({

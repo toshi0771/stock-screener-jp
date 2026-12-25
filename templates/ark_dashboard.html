@@ -51,7 +51,7 @@
     <header>
         <a class="back" href="/">← 株スクに戻る</a>
         <h1>ARKダッシュボード</h1>
-        <p class="subtitle">ARK保有の米国株・為替・先物・暗号通貨を、日足の50EMAと200EMAの傾きで判定します</p>
+        <p class="subtitle">ARK保有の米国株・為替・先物・暗号通貨を、日足の50EMA・200EMAと、ひげで判定します</p>
         <button class="run-btn" id="runBtn">スクリーニング</button>
         <span class="meta" id="meta"></span>
         <div class="legend">
@@ -69,9 +69,9 @@
 
 <script>
 var SECTIONS = [
-    {key: 'up', cls: 'up-c', label: '上昇中', desc: '価格が50EMAの上で、50EMA・200EMAが緩やかに上向き(急騰は除く)'},
-    {key: 'rev_up', cls: 'revup-c', label: '転換 下降→上昇', desc: '下向きだった50EMAが上向きに転じ、200EMAは下向きでなく、価格が20EMA以上'},
-    {key: 'rev_down', cls: 'revdown-c', label: '転換 上昇→下降', desc: '上向きだった50EMAが下向きに転じ、200EMAは上向きでなく、価格が20EMA以下'}
+    {key: 'up', cls: 'up-c', label: '上昇中', desc: '50EMAが3ヶ月以上続けて上向きで、ゆっくり上昇している銘柄(急騰は除く)'},
+    {key: 'rev_up', cls: 'revup-c', label: '転換 下降→上昇', desc: '直近5日以内に、60日の底値圏で下ひげが出た銘柄(位置0% = 60日の最安値)'},
+    {key: 'rev_down', cls: 'revdown-c', label: '転換 上昇→下降', desc: '直近5日以内に、60日の高値圏で上ひげが出た銘柄(位置0% = 60日の最高値)'}
 ];
 var CLASS_LABEL = {stock: '米国株', fx: '為替', futures: '先物', crypto: '暗号通貨'};
 
@@ -100,9 +100,10 @@ function bar(r) {
 function card(r, key) {
     var detail;
     if (key === 'up') {
-        detail = '50EMA傾き <b>' + sgn(r.slope50, 1) + '</b> / 200EMA傾き <b>' + sgn(r.slope200, 1) + '</b><br>50EMAとの乖離 <b>' + sgn(r.dev50, 1) + '</b>';
+        detail = '上昇の継続 <b>' + (r.up_months >= 9 ? '9ヶ月以上' : r.up_months + 'ヶ月') + '</b><br>50EMA傾き <b>' + sgn(r.slope50, 1) + '</b> / 200EMA傾き <b>' + sgn(r.slope200, 1) + '</b><br>50EMAとの乖離 <b>' + sgn(r.dev50, 1) + '</b>';
     } else {
-        detail = '以前の50EMA傾き <b>' + sgn(r.prior50, 1) + '</b> → 直近5日 <b>' + sgn(r.now50, 2) + '</b><br>200EMA傾き <b>' + sgn(r.slope200, 1) + '</b>';
+        var low = key === 'rev_up';
+        detail = (low ? '下ひげ' : '上ひげ') + ' <b>' + esc(String(r.wick_date || '-').slice(5).replace('-', '/')) + '</b>(その日の値幅の <b>' + fmt(r.wick_pct, 0) + '%</b>)<br>60日の' + (low ? '底値' : '高値') + 'からの位置 <b>' + fmt(r.zone_pos, 0) + '%</b> / 50EMAとの乖離 <b>' + sgn(r.dev50, 1) + '</b>';
     }
     return '<div class="card"><div class="card-head"><div><span class="sym">' + esc(r.symbol) + '</span><span class="cls">' +
         esc(CLASS_LABEL[r.asset_class] || r.asset_class) + '</span></div><div class="price">終値 ' +
