@@ -86,6 +86,7 @@ async def main():
         )
         bb_time = int((datetime.now() - bb_start).total_seconds() * 1000)
         logger.info(f"✅ ボリンジャーバンド検出: {len(bollinger_band)}銘柄 ({bb_time}ms)")
+        screener.log_logic_stats("ボリンジャーバンド")
         
         # 🔧 FIX: 既に取得済みなので再取得不要（datetimeを文字列に変換）
         target_date = screener.latest_trading_date.strftime('%Y-%m-%d')

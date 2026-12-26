@@ -97,39 +97,8 @@ async def main():
         target_date = screener.latest_trading_date.strftime('%Y-%m-%d')
         logger.info(f"📅 最新取引日（保存用）: {target_date}")
         
-        # 統計情報を表示
-        if hasattr(screener, 'pullback_stats'):
-            stats = screener.pullback_stats
-            logger.info("\n" + "="*60)
-            logger.info("📊 200日新高値押し目スクリーニング 詳細統計")
-            logger.info("="*60)
-            logger.info(f"📄 処理対象: {stats['total']:,}銘柄")
-            
-            if stats['total'] > 0:
-                logger.info(f"✅ データ取得成功: {stats['has_data']:,}銘柄 ({stats['has_data']/stats['total']*100:.1f}%)")
-            
-            logger.info(f"\n🔹 条件別通過状況:")
-            
-            if stats['has_data'] > 0:
-                logger.info(f"  1️⃣ 60日以内に52週高値更新: {stats['recent_high']:,}銘柄 ({stats['recent_high']/stats['has_data']*100:.2f}%)")
-            
-            if stats['recent_high'] > 0:
-                logger.info(f"  2️⃣ 30%以内の押し目: {stats['within_30pct']:,}銘柄 ({stats['within_30pct']/stats['recent_high']*100:.2f}%)")
-            
-            logger.info(f"\n🔹 EMAタッチ別統計:")
-            logger.info(f"  🔸 10EMAタッチ: {stats['ema10_touch']:,}銘柄")
-            logger.info(f"  🔸 20EMAタッチ: {stats['ema20_touch']:,}銘柄")
-            logger.info(f"  🔸 50EMAタッチ: {stats['ema50_touch']:,}銘柄")
-            
-            if stats['within_30pct'] > 0:
-                logger.info(f"  ✅ いずれかのEMAタッチ: {stats['any_ema_touch']:,}銘柄 ({stats['any_ema_touch']/stats['within_30pct']*100:.2f}%)")
-            
-            if stats['any_ema_touch'] > 0:
-                logger.info(f"  📈 EMA50上昇トレンド: {stats['ema50_rising']:,}銘柄 ({stats['ema50_rising']/stats['any_ema_touch']*100:.2f}%)")
-            
-            logger.info(f"\n⭐ 全条件通過: {stats['passed_all']:,}銘柄")
-            logger.info("="*60 + "\n")
-        
+        screener.log_logic_stats("200日新高値押し目")
+
         # 2日連続で表示された銘柄を除外し、他のタッチ銘柄に入れ替える
         # （EMAタッチが続いていても、同じ銘柄ばかり表示され続けるとの指摘のため、
         #   3日目は候補から一旦外し、まだ表示していない他の該当銘柄に譲る）

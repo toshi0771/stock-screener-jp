@@ -20,6 +20,7 @@ import psutil
 from price_cache import get_cache
 from persistent_cache import PersistentPriceCache
 from trading_day_helper import get_latest_trading_day, get_date_range_for_screening
+from screening_logic import bollinger_breakout, trend_pullback, has_split_gap
 
 # ============================================================
 # スクリーニングオプション設定
@@ -955,26 +956,12 @@ class StockScreener:
         self.perfect_order_stats["total"] += 1
 
         try:
-            end_date = self.latest_trading_date
-            # 52週高値判定＋出来高20日平均のために370日分取得
-            start_str, end_str = get_date_range_for_screening(end_date, 370)
-
-            df = await self.persistent_cache.get_or_fetch_incremental(
-                code, start_str, end_str,
-                lambda f, t: self.price_client.get_prices_daily_quotes(session, code, f, t),
-                max_age_days=60
-            )
-
-            if df is None or len(df) < MIN_BARS_FOR_YEAR_HIGH:
+            # 52週高値の判定のために370日分取得（分割の補正・鮮度チェックは _load_ohlcv 側）
+            loaded = await self._load_ohlcv(code, session, days=370)
+            if loaded is None:
                 return None
-
-            # キャッシュの鮮度チェック（1日以内の許容 = J-Quantsの配信遅延を吸収しつつ、
-            # 多日ズレたデータが「本日の結果」として誤表示されるのを防ぐ）
-            latest_check = df.iloc[-1]
-            latest_data_date = pd.to_datetime(latest_check['Date']).date()
-            end_date_obj = datetime.strptime(end_str, '%Y%m%d').date()
-            if (end_date_obj - latest_data_date).days > 1:
-                logger.debug(f"キャッシュデータが古すぎる [{code}]: 最新={latest_data_date}, 実行日={end_date_obj}")
+            df, _ = loaded
+            if len(df) < MIN_BARS_FOR_YEAR_HIGH:
                 return None
 
             self.perfect_order_stats["has_data"] += 1
@@ -1085,294 +1072,128 @@ class StockScreener:
             return None
 
 
+    async def _load_ohlcv(self, code, session, days: int = 360):
+        """判定用の日足を取得する。当日分が無い・データが無い場合はNone。
+
+        戻り値は (df, (o, h, l, c, v))。株式分割がキャッシュに未調整のまま
+        混ざっている場合は、全期間を取り直してから返す。
+        """
+        # ハンマー（370日）が保存したキャッシュの範囲に収まる日数にしている
+        start_str, end_str = get_date_range_for_screening(self.latest_trading_date, days)
+        fetch = lambda f, t: self.price_client.get_prices_daily_quotes(session, code, f, t)
+        df = await self.persistent_cache.get_or_fetch_incremental(
+            code, start_str, end_str, fetch, max_age_days=60)
+
+        def clean(d):
+            if d is None or len(d) == 0:
+                return None
+            d = d.dropna(subset=["Open", "High", "Low", "Close"])
+            d = d[d["Close"] > 0].reset_index(drop=True)
+            return d if len(d) else None
+
+        df = clean(df)
+        if df is None:
+            return None
+        if has_split_gap(df["Close"].to_numpy(dtype=float)):
+            fresh = clean(await fetch(start_str, end_str))
+            if fresh is None:
+                return None  # 段差のあるデータでは判定しない
+            await self.persistent_cache.set(code, start_str, end_str, fresh.copy())
+            df = fresh
+        # 1日遅れまで許容（データ配信の遅延で全銘柄0件になる事故を防ぐ）
+        end_day = datetime.strptime(end_str, "%Y%m%d").date()
+        if (end_day - pd.to_datetime(df["Date"].iloc[-1]).date()).days > 1:
+            return None
+        cols = tuple(df[k].to_numpy(dtype=float) for k in ("Open", "High", "Low", "Close"))
+        return df, cols + (df["Volume"].fillna(0).to_numpy(dtype=float),)
+
+    def _count_reason(self, method: str, reason: str):
+        """条件ごとの脱落数を数える（ログ用）"""
+        if not hasattr(self, "logic_stats"):
+            self.logic_stats = {}
+        stats = self.logic_stats.setdefault(method, {})
+        stats[reason] = stats.get(reason, 0) + 1
+
+    def log_logic_stats(self, method: str):
+        stats = getattr(self, "logic_stats", {}).get(method, {})
+        logger.info("=" * 60)
+        logger.info(f"📊 {method} 判定の内訳（合計 {sum(stats.values()):,}銘柄）")
+        for reason, n in sorted(stats.items(), key=lambda kv: -kv[1]):
+            logger.info(f"  {reason}: {n:,}銘柄")
+        logger.info("=" * 60)
+
     async def screen_stock_bollinger_band(self, stock: Dict, session: aiohttp.ClientSession) -> Optional[Dict]:
-        """単一銘柄のボリンジャーバンドスクリーニング"""
+        """静かな持ち合いからの±3σ放れ（条件は screening_logic.BB）"""
         code = stock["Code"]
-        # V2 APIでは "CoName"、V1 APIでは "CompanyName"
-        name = stock.get("CoName", stock.get("CompanyName", f"銘柄{code}"))
-        # V2 APIでは "Mkt" フィールド、V1 APIでは "MarketCode" フィールド
-        market = stock.get("Mkt", stock.get("MarketCode", ""))
-        
+        label = "ボリンジャーバンド"
         try:
-            # キャッシュされた最新の取引日を使用
-            end_date = self.latest_trading_date
-            
-            # 日付範囲を取得（50日分、20SMAのみ必要）
-            start_str, end_str = get_date_range_for_screening(end_date, 50)
-            
-            # 永続キャッシュから取得を試みる（不足分のみ差分取得）
-            df = await self.persistent_cache.get_or_fetch_incremental(
-                code, start_str, end_str,
-                lambda f, t: self.price_client.get_prices_daily_quotes(session, code, f, t),
-                max_age_days=60
-            )
-            
-            if df is None or len(df) < 20:
+            loaded = await self._load_ohlcv(code, session)
+            if loaded is None:
+                self._count_reason(label, "データ取得不可")
                 return None
-            
-            latest = df.iloc[-1]
-            latest_data_date = pd.to_datetime(latest['Date']).date()
-            end_date_obj = datetime.strptime(end_str, '%Y%m%d').date()
-            
-            # キャッシュの最新データが実行日から1日を超えて古い場合は除外
-            # 以前は「完全一致（0日）」だったが、J-Quantsのデータ配信が
-            # 予定時刻より遅れた日に全銘柄が弾かれ0件になる事故が発生したため、
-            # 1日分だけ許容するよう緩和（3日許容だと古いデータが紛れ込むため、
-            # その中間を取る）。
-            if (end_date_obj - latest_data_date).days > 1:
-                logger.debug(f"当日データではない [{code}]: 最新={latest_data_date}, 実行日={end_date_obj}")
+            _, bars = loaded
+            r, reason = bollinger_breakout(*bars)
+            self._count_reason(label, reason)
+            if r is None:
                 return None
-            
-            # ボリンジャーバンド計算
-            df['SMA20'] = df['Close'].rolling(window=20).mean()
-            df['STD20'] = df['Close'].rolling(window=20).std()
-            df['Upper3'] = df['SMA20'] + (df['STD20'] * 3)
-            df['Lower3'] = df['SMA20'] - (df['STD20'] * 3)
-            
-            latest = df.iloc[-1]
-            
-            # デバッグ: キャッシュデータの最新日付と乖離率をサンプル出力
-            if code in ["7203", "6758", "9984"]:  # トヨタ・ソニー・ソフトバンクでサンプル確認
-                latest_date = latest.get('Date', 'unknown')
-                upper_ratio = (float(latest['Close']) / float(latest['Upper3']) - 1) * 100
-                lower_ratio = (float(latest['Lower3']) / float(latest['Close']) - 1) * 100
-                logger.info(f"🔍 BB Debug [{code}]: 最新日={latest_date}, Close={latest['Close']:.0f}, "
-                           f"Upper3={latest['Upper3']:.0f}({upper_ratio:+.1f}%), "
-                           f"Lower3={latest['Lower3']:.0f}({lower_ratio:+.1f}%)")
-            
-            # ±3σタッチ判定
-            if latest['Close'] >= latest['Upper3'] or latest['Close'] <= latest['Lower3']:
-                touch_direction = "upper" if latest['Close'] >= latest['Upper3'] else "lower"
-                
-                return {
-                    "code": code,
-                    "name": name,
-                    "price": float(latest['Close']),
-                    "sma20": float(latest['SMA20']),
-                    "upper_3sigma": float(latest['Upper3']),
-                    "lower_3sigma": float(latest['Lower3']),
-                    "touch_direction": touch_direction,
-                    "market": self._market_code_to_name(market),
-                    "volume": int(latest.get('Volume', 0))
-                }
-            
-            return None
-            
-        except Exception as e:
-            logger.debug(f"スクリーニングエラー [{code}]: {e}")
-            return None
-    
-    async def screen_stock_200day_pullback(self, stock: Dict, session: aiohttp.ClientSession) -> Optional[Dict]:
-        """単一銘柄の200日新高値押し目スクリーニング（EMAタッチ・ストキャスオプション付き）"""
-        # 統計情報用のカウンターを初期化（初回のみ）
-        if not hasattr(self, 'pullback_stats'):
-            self.pullback_stats = {
-                'total': 0,
-                'has_data': 0,
-                'recent_high': 0,
-                'within_30pct': 0,
-                'ema10_touch': 0,
-                'ema20_touch': 0,
-                'ema50_touch': 0,
-                'any_ema_touch': 0,
-                'ema50_rising': 0,  # EMA50上昇トレンド条件通過
-                'passed_all': 0
-            }
-        
-        self.pullback_stats['total'] += 1
-        
-        code = stock["Code"]
-        # V2 APIでは "CoName"、V1 APIでは "CompanyName"
-        name = stock.get("CoName", stock.get("CompanyName", f"銘柄{code}"))
-        # V2 APIでは "Mkt" フィールド、V1 APIでは "MarketCode" フィールド
-        market = stock.get("Mkt", stock.get("MarketCode", ""))
-        
-        # デバッグモード
-        debug_mode = os.getenv('DEBUG_MODE', 'false').lower() == 'true'
-        debug_stock_code = os.getenv('DEBUG_STOCK_CODE', '')
-        # 文字列比較を確実にするため、両方を文字列に変換
-        is_debug_target = debug_mode and str(code) == str(debug_stock_code)
-        
-        # デバッグ対象銘柄のみ詳細ログ出力
-        if is_debug_target:
-            logger.info(f"⚡ DEBUG: screen_stock_200day_pullback() 開始 - {name}({code})")
-        
-        try:
-            # キャッシュされた最新の取引日を使用
-            end_date = self.latest_trading_date
-            
-            # 日付範囲を取得（200日分、キャッシュ範囲内に収める）
-            start_str, end_str = get_date_range_for_screening(end_date, 200)
-            
-            # 永続キャッシュから取得を試みる（不足分のみ差分取得）
-            df = await self.persistent_cache.get_or_fetch_incremental(
-                code, start_str, end_str,
-                lambda f, t: self.price_client.get_prices_daily_quotes(session, code, f, t),
-                max_age_days=220
-            )
-            
-            if df is None or len(df) < 20:  # 営業日20日分あればOK（最低限の判定可能）
-                return None
-            
-            # キャッシュの鮮度チェック（1日以内の許容）
-            # 完全一致（0日）にしていたところ、J-Quantsのデータ配信が
-            # 予定時刻より遅れた日に全銘柄が弾かれ0件になる事故が発生したため、
-            # 1日分だけ許容するよう緩和（5日許容だと古いデータが紛れ込むため、
-            # その中間を取る）。
-            latest = df.iloc[-1]
-            latest_data_date = pd.to_datetime(latest['Date']).date()
-            end_date_obj = datetime.strptime(end_str, '%Y%m%d').date()
-            if (end_date_obj - latest_data_date).days > 1:
-                logger.debug(f"当日データではない [{code}]: 最新={latest_data_date}, 実行日={end_date_obj}")
-                return None
-            
-            self.pullback_stats['has_data'] += 1
-            
-            # EMA計算
-            df['EMA10'] = self.calculate_ema(df['Close'], 10)
-            df['EMA20'] = self.calculate_ema(df['Close'], 20)
-            df['EMA50'] = self.calculate_ema(df['Close'], 50)
-            
-            # 200日最高値（最低100日分のデータが必要）
-            # データ不足の場合は除外（30日データで200日高値を計算する誤りを防ぐ）
-            if len(df) < 100:
-                logger.debug(f"[{code}] データ不足: {len(df)}日分（100日以上必要）")
-                return None
-            lookback_days = min(200, len(df))
-            high_200d = df['High'].tail(lookback_days).max()
-            latest = df.iloc[-1]
-            current_price = latest['Close']
-            
-            # 200日新高値を記録した日を特定
-            high_200d_date_idx = df['High'].tail(lookback_days).idxmax()
-            days_since_high = len(df) - 1 - high_200d_date_idx
-            
-            # 条件1: 過去60日以内に200日新高値を更新していること
-            if days_since_high <= 60:
-                self.pullback_stats['recent_high'] += 1
-            else:
-                return None
-            
-            # 新高値からの下落率
-            pullback_pct = ((high_200d - current_price) / high_200d) * 100
-            
-            # 条件2: 200日新高値から 5%〜30% の押し目
-            # ・5%未満 → 高値圏そのもの（「まんま新高値」に見えてしまう押し目でない状態）
-            # ・30%超  → 下落しすぎ（トレンド崩壊の可能性）
-            if 5 <= pullback_pct <= 30:
-                self.pullback_stats['within_30pct'] += 1
-            else:
-                return None
-            
-            # EMAタッチ判定（4本値のいずれかがEMAにタッチ）
-            touched_emas = []
-            
-            # 当日の4本値を取得
-            open_price = latest['Open']
-            high_price = latest['High']
-            low_price = latest['Low']
-            close_price = latest['Close']
-            
-            # デバッグログ
-            if is_debug_target:
-                logger.info(f"\n{'='*60}")
-                logger.info(f"🔍 デバッグ詳細: {name}({code})")
-                logger.info(f"日付: {latest['Date']}")
-                logger.info(f"4本値:")
-                logger.info(f"  始値: {open_price:,.0f}円")
-                logger.info(f"  高値: {high_price:,.0f}円")
-                logger.info(f"  安値: {low_price:,.0f}円")
-                logger.info(f"  終値: {close_price:,.0f}円")
-                logger.info(f"EMA:")
-                logger.info(f"  EMA10: {latest['EMA10']:,.2f}円")
-                logger.info(f"  EMA20: {latest['EMA20']:,.2f}円")
-                logger.info(f"  EMA50: {latest['EMA50']:,.2f}円")
-                logger.info(f"200日新高値: {high_200d:,.0f}円")
-                logger.info(f"200日新高値更新日: {df.iloc[high_200d_date_idx]['Date']} ({days_since_high}日前)")
-                logger.info(f"下落率: {pullback_pct:.2f}%")
-            
-            # EMA10タッチ判定：ローソク足の範囲内にEMAがあるか
-            # かつ終値がEMAより上（下落中にEMAを下抜けするケースを除外）
-            if low_price <= latest['EMA10'] <= high_price and close_price >= latest['EMA10']:
-                touched_emas.append("10EMA")
-                self.pullback_stats['ema10_touch'] += 1
-            
-            # EMA20タッチ判定
-            if low_price <= latest['EMA20'] <= high_price and close_price >= latest['EMA20']:
-                touched_emas.append("20EMA")
-                self.pullback_stats['ema20_touch'] += 1
-            
-            # EMA50タッチ判定
-            if low_price <= latest['EMA50'] <= high_price and close_price >= latest['EMA50']:
-                touched_emas.append("50EMA")
-                self.pullback_stats['ema50_touch'] += 1
-            
-            if is_debug_target:
-                logger.info(f"\nタッチ判定（安値≦EMA≦高値 かつ 終値≧EMA）:")
-                logger.info(f"  EMA10タッチ: {low_price} <= {latest['EMA10']:.2f} <= {high_price} & close{close_price}>={latest['EMA10']:.2f} → {'✅' if '10EMA' in touched_emas else '❌'}")
-                logger.info(f"  EMA20タッチ: {low_price} <= {latest['EMA20']:.2f} <= {high_price} & close{close_price}>={latest['EMA20']:.2f} → {'✅' if '20EMA' in touched_emas else '❌'}")
-                logger.info(f"  EMA50タッチ: {low_price} <= {latest['EMA50']:.2f} <= {high_price} & close{close_price}>={latest['EMA50']:.2f} → {'✅' if '50EMA' in touched_emas else '❌'}")
-                logger.info(f"タッチしたEMA: {touched_emas if touched_emas else 'なし'}")
-                logger.info(f"{'='*60}\n")
-            
-            if touched_emas:
-                self.pullback_stats['any_ema_touch'] += 1
-            else:
-                return None
-            
-            # EMAフィルター適用
-            if PULLBACK_EMA_FILTER != "all":
-                if PULLBACK_EMA_FILTER == "10ema" and "10EMA" not in touched_emas:
-                    return None
-                elif PULLBACK_EMA_FILTER == "20ema" and "20EMA" not in touched_emas:
-                    return None
-                elif PULLBACK_EMA_FILTER == "50ema" and "50EMA" not in touched_emas:
-                    return None
-            
-            # ストキャスティクス計算
-            stoch_k, stoch_d = self.calculate_stochastic(df)
-            
-            # ストキャスティクスフィルター適用
-            if PULLBACK_STOCHASTIC_FILTER:
-                if stoch_k is None or stoch_k > 20:  # 売られすぎ閾値
-                    return None
-            
-            # 条件: EMA50が20日前より明確に上昇している（横ばいを除外）
-            # 以前は「わずかでも上」なら通過していたため、実質横ばいの銘柄も
-            # 「上昇トレンド」として検出されてしまっていた。3%以上の上昇を必須にする。
-            EMA50_RISING_MIN_PCT = 3.0
-            if len(df) >= 20:
-                ema50_20days_ago = float(df['EMA50'].iloc[-20])
-                ema50_now = float(latest['EMA50'])
-                ema50_rise_pct = (ema50_now - ema50_20days_ago) / ema50_20days_ago * 100 if ema50_20days_ago > 0 else 0
-                if ema50_rise_pct < EMA50_RISING_MIN_PCT:
-                    logger.debug(f"[{code}] EMA50横ばい/下降: 20日騰落率={ema50_rise_pct:.1f}%（{EMA50_RISING_MIN_PCT}%未満）")
-                    return None
-            self.pullback_stats['ema50_rising'] += 1
-            
-            # 全条件通過！
-            self.pullback_stats['passed_all'] += 1
-            
             return {
                 "code": code,
-                "name": name,
-                "price": float(current_price),
-                "high_200day": float(high_200d),
-                "pullback_pct": round(pullback_pct, 2),
-                "touched_emas": ",".join(touched_emas),
-                "ema_10": float(latest['EMA10']),
-                "ema_20": float(latest['EMA20']),
-                "ema_50": float(latest['EMA50']),
-                "stochastic_k": round(stoch_k, 2) if stoch_k is not None else None,
-                "stochastic_d": round(stoch_d, 2) if stoch_d is not None else None,
-                "market": self._market_code_to_name(market),
-                "volume": int(latest.get('Volume', 0))
+                "name": stock.get("CoName", stock.get("CompanyName", f"銘柄{code}")),
+                "price": float(bars[3][-1]),
+                "sma20": r["sma20"],
+                "upper_3sigma": r["upper3"],
+                "lower_3sigma": r["lower3"],
+                "touch_direction": r["side"],
+                "market": self._market_code_to_name(stock.get("Mkt", stock.get("MarketCode", ""))),
+                "volume": int(bars[4][-1]),
             }
-            
         except Exception as e:
+            self._count_reason(label, "エラー")
             logger.debug(f"スクリーニングエラー [{code}]: {e}")
             return None
-    
+
+    async def screen_stock_200day_pullback(self, stock: Dict, session: aiohttp.ClientSession) -> Optional[Dict]:
+        """きれいなジグザグ上昇の押し目（条件は screening_logic.PB）"""
+        code = stock["Code"]
+        label = "200日新高値押し目"
+        try:
+            loaded = await self._load_ohlcv(code, session)
+            if loaded is None:
+                self._count_reason(label, "データ取得不可")
+                return None
+            df, bars = loaded
+            r, reason = trend_pullback(*bars)
+            if r is not None and PULLBACK_EMA_FILTER != "all" \
+                    and PULLBACK_EMA_FILTER.upper() not in r["touched"]:
+                r, reason = None, "EMAフィルター"
+            stoch_k = stoch_d = None
+            if r is not None:
+                stoch_k, stoch_d = self.calculate_stochastic(df)
+                if PULLBACK_STOCHASTIC_FILTER and (stoch_k is None or stoch_k > 20):
+                    r, reason = None, "ストキャスティクス"
+            self._count_reason(label, reason)
+            if r is None:
+                return None
+            return {
+                "code": code,
+                "name": stock.get("CoName", stock.get("CompanyName", f"銘柄{code}")),
+                "price": float(bars[3][-1]),
+                "high_200day": r["high"],
+                "pullback_pct": round(r["pullback_pct"], 2),
+                "touched_emas": ",".join(r["touched"]),
+                "ema_10": r["ema10"],
+                "ema_20": r["ema20"],
+                "ema_50": r["ema50"],
+                "stochastic_k": round(stoch_k, 2) if stoch_k is not None else None,
+                "stochastic_d": round(stoch_d, 2) if stoch_d is not None else None,
+                "market": self._market_code_to_name(stock.get("Mkt", stock.get("MarketCode", ""))),
+                "volume": int(bars[4][-1]),
+            }
+        except Exception as e:
+            self._count_reason(label, "エラー")
+            logger.debug(f"スクリーニングエラー [{code}]: {e}")
+            return None
+
     async def process_stocks_batch(self, stocks: List[Dict], screening_func, method_name: str):
         """銘柄のバッチ処理"""
         self.progress["total"] = len(stocks)
@@ -1519,44 +1340,8 @@ class StockScreener:
         # 間引き処理
         week52_pullback_sampled = sample_stocks_balanced(week52_pullback, max_per_range=10)
         
-        # 統計情報を表示
-        if hasattr(self, 'pullback_stats'):
-            stats = self.pullback_stats
-            logger.info("\n" + "="*60)
-            logger.info("📊 200日新高値押し目スクリーニング 詳細統計")
-            logger.info("="*60)
-            logger.info(f"📄 処理対象: {stats['total']:,}銘柄")
-            
-            if stats['total'] > 0:
-                logger.info(f"✅ データ取得成功: {stats['has_data']:,}銘柄 ({stats['has_data']/stats['total']*100:.1f}%)")
-            else:
-                logger.info(f"✅ データ取得成功: {stats['has_data']:,}銘柄")
-            
-            logger.info(f"\n🔹 条件別通過状況:")
-            
-            if stats['has_data'] > 0:
-                logger.info(f"  1️⃣ 60日以内に200日新高値更新: {stats['recent_high']:,}銘柄 ({stats['recent_high']/stats['has_data']*100:.2f}%)")
-            else:
-                logger.info(f"  1️⃣ 60日以内に200日新高値更新: {stats['recent_high']:,}銘柄")
-            
-            if stats['recent_high'] > 0:
-                logger.info(f"  2️⃣ 30%以内の押し目: {stats['within_30pct']:,}銘柄 ({stats['within_30pct']/stats['recent_high']*100:.2f}% of 条件1通過)")
-            else:
-                logger.info(f"  2️⃣ 30%以内の押し目: {stats['within_30pct']:,}銘柄 (条件1通過が0のため計算不可)")
-            
-            logger.info(f"\n🔹 EMAタッチ別統計:")
-            logger.info(f"  🔸 10EMAタッチ: {stats['ema10_touch']:,}銘柄")
-            logger.info(f"  🔸 20EMAタッチ: {stats['ema20_touch']:,}銘柄")
-            logger.info(f"  🔸 50EMAタッチ: {stats['ema50_touch']:,}銘柄")
-            
-            if stats['within_30pct'] > 0:
-                logger.info(f"  ✅ いずれかのEMAタッチ: {stats['any_ema_touch']:,}銘柄 ({stats['any_ema_touch']/stats['within_30pct']*100:.2f}% of 条件2通過)")
-            else:
-                logger.info(f"  ✅ いずれかのEMAタッチ: {stats['any_ema_touch']:,}銘柄 (条件2通過が0のため計算不可)")
-            
-            logger.info(f"\n⭐ 全条件通過: {stats['passed_all']:,}銘柄")
-            logger.info("="*60 + "\n")
-        
+        self.log_logic_stats("200日新高値押し目")
+
         screening_id = self.sb_client.save_screening_result(
             "200day_pullback", datetime.now().strftime('%Y-%m-%d'),
             len(week52_pullback), pb_time  # 元の検出数

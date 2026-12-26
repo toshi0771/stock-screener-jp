@@ -212,7 +212,9 @@ class YFinanceClient:
             return None
 
         tickers = [code_to_ticker(c) for c in stock_codes]
-        start = _yyyymmdd_to_ymd(date)
+        # 当日だけでなく直近1週間を取る（リクエスト回数は同じ）。前日までに取得に
+        # 失敗した銘柄があっても、キャッシュに日付の抜けが残らないようにするため。
+        start = _yyyymmdd_to_ymd(date, offset_days=-7)
         end = _yyyymmdd_to_ymd(date, offset_days=1)
 
         logger.info(f"📡 yfinance一括取得開始: {date} ({len(tickers)}銘柄)")
