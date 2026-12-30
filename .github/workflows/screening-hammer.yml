@@ -52,6 +52,7 @@ jobs:
         JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
         SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
         SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         AUTO_RUN: ${{ github.event.inputs.auto }}
       run: |
         python run_hammer.py

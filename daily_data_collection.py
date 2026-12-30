@@ -107,7 +107,8 @@ class SupabaseClient:
     
     def __init__(self):
         self.url = os.getenv('SUPABASE_URL')
-        self.key = os.getenv('SUPABASE_ANON_KEY')
+        # 書き込み用。管理者用キーがあれば優先し、なければ従来の公開キーを使う
+        self.key = os.getenv('SUPABASE_SERVICE_ROLE_KEY') or os.getenv('SUPABASE_ANON_KEY')
         self.enabled = bool(self.url and self.key)
         self.client = None
         
